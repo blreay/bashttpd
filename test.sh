@@ -12,7 +12,7 @@
 # 服务器无登录/会话 (bashttpd 不支持认证), 故无 login/cookie;
 #   ping     探活: GET / 并识别 bashttpd (Server: Slash Bin Slash Bash)
 #   download <URL路径> [本地保存路径]
-#                    下载文件 (GET <URL路径>; 不给本地路径则按 URL 末段保存到当前目录)
+#                    下载文件 (默认保存到当前目录; Python 模式传已有目录则保留原文件名)
 #   upload <本地文件> [URL目录]  上传 (POST + X-Bas-Action: upload, raw body 等价 upload_stream)
 #   upload_stream <本地文件> [URL目录]  同 upload (bashttpd 只支持 raw body, 保留与
 #                    参考工具一致的入口; 大文件两种写法等价, 无 multipart 之分)
@@ -156,7 +156,8 @@ def norm_uri_path(p):
         die("缺少 URL 路径参数")
     if ".." in p:
         die("URL 路径不允许含 .. (服务端拒绝)")
-    return p
+    # urllib 要求请求目标是 ASCII；保留 URL 分隔符和已有的 %XX 转义。
+    return urllib.parse.quote(p, safe=":/?#[]@!$&'()*+,;=%")
 
 
 # ---------- GET 类 ----------
@@ -182,8 +183,9 @@ def do_download(remote, localf=None):
     if code != 200:
         print("HTTP %s: %s" % (code, read_body(resp)[:200]))
         sys.exit(1)
-    if not localf:
-        localf = os.path.basename(urllib.parse.unquote(remote.split("?")[0])) or "bas_download"
+    if not localf or os.path.isdir(localf):
+        name = os.path.basename(urllib.parse.unquote(remote.split("?")[0])) or "bas_download"
+        localf = os.path.join(localf or "", name)
     n = 0
     with open(localf, "wb") as f:
         shutil.copyfileobj(resp, f, 1 << 16)
@@ -450,18 +452,28 @@ def do_smoke():
     ok("download 回环一致") if (code == 200 and same) else ng("download 回环一致", "HTTP %s same=%s" % (code, same))
     os.remove(T2)
 
-    # 3c 二进制回环
-    print("-- 3c. 二进制文件回环")
+    # 3c 中文二进制文件用原始路径下载到本地目录
+    print("-- 3c. 下载中文二进制文件到本地目录")
     bin_content = bytes(range(256)) * 64
-    bname = quote("%s-f.bin" % tag)
+    bin_name = "%s-中文文件.bin" % tag
+    bname = quote(bin_name)
     code, resp = http("POST", sd, data=bin_content, headers={
         "X-Bas-Action": "upload", "X-Bas-Name": bname,
         "Content-Type": "application/octet-stream",
         "Content-Length": str(len(bin_content))})
     read_body(resp)
-    code, resp = http("GET", sd + bname)
-    got = resp.read(); resp.close()
-    ok("二进制回环") if (code == 200 and got == bin_content) else ng("二进制回环", "HTTP %s len=%d" % (code, len(got)))
+    if code != 200:
+        ng("中文二进制回环", "上传 HTTP %s" % code)
+    else:
+        with tempfile.TemporaryDirectory() as outdir:
+            try:
+                do_download(sd + bin_name, outdir)
+                with open(os.path.join(outdir, bin_name), "rb") as f:
+                    got = f.read()
+            except (OSError, SystemExit) as e:
+                ng("中文二进制回环", "下载失败: %s" % e)
+            else:
+                ok("中文二进制回环") if got == bin_content else ng("中文二进制回环", "内容不同")
 
     # 4 list 能看到上传的文件
     print("-- 4. list 目录页包含上传文件")
