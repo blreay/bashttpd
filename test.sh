@@ -34,6 +34,14 @@
 # ============================================================
 set -u
 
+# Git Bash (MSYS2) 启动原生 Windows 程序 (如 python3.exe) 时, 会把环境变量值里的
+# POSIX 路径自动转成 Windows 路径 ("/" -> "C:\Program Files\Git\"), 导致
+# BAS_REMOTE_DIR 被改写; 用 MSYS2_ENV_CONV_EXCL 排除 (Git for Windows 此版本
+# 只支持单个精确变量名, 不支持冒号列表/正则; BAS_URL/BAS_MODE_CID 值非路径不受影响)
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*) export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:-BAS_REMOTE_DIR}" ;;
+esac
+
 URL="${URL:-http://127.0.0.1:38080}"
 MODE="${MODE:-python}"
 REMOTE_DIR="${REMOTE_DIR:-/}"
