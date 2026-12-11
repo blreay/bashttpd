@@ -12,7 +12,9 @@
 # 服务器无登录/会话 (bashttpd 不支持认证), 故无 login/cookie;
 #   ping     探活: GET / 并识别 bashttpd (Server: Slash Bin Slash Bash)
 #   download <URL路径> [本地保存路径]
-#                    下载文件 (默认保存到当前目录; Python 模式传已有目录则保留原文件名)
+#                    下载文件 (URL路径可省略前导 /, 即相对站点根; 路径以 / 开头时视为
+#                    远端绝对路径, 自动加 /os_root/ 前缀, 因远端站点根映射到 /os_root;
+#                    默认保存到当前目录; Python 模式传已有目录则保留原文件名)
 #   upload <本地文件> [URL目录]  上传 (POST + X-Bas-Action: upload, raw body 等价 upload_stream)
 #   upload_stream <本地文件> [URL目录]  同 upload (bashttpd 只支持 raw body, 保留与
 #                    参考工具一致的入口; 大文件两种写法等价, 无 multipart 之分)
@@ -83,6 +85,16 @@ for l in sys.stdin.read().splitlines():
     if l: print(urllib.parse.quote(l, safe=""))'
 }
 
+# 远端 bashttpd 把站点根映射到 /os_root: 用户传远端绝对路径时自动加 /os_root 前缀
+# (已是 /os_root 开头的不再重复加)
+map_abs_osroot() {
+  case "$1" in
+    /os_root|/os_root/*) printf '%s' "$1" ;;
+    /*)                  printf '/os_root%s' "$1" ;;
+    *)                   printf '%s' "$1" ;;
+  esac
+}
+
 # 取 URL 目录参数 (各 action 的最后一个可选参数); 未给则为 $REMOTE_DIR
 last_dir() {
   if [ -n "${1:-}" ]; then printf '%s' "$1"; else printf '%s' "$REMOTE_DIR"; fi
@@ -92,8 +104,15 @@ last_dir() {
 # python 模式: 内嵌纯标准库实现 (urllib, 无第三方依赖)
 # ============================================================
 pyexec() {
-  BAS_URL="$URL" BAS_MODE_CID="$MODE" BAS_REMOTE_DIR="$REMOTE_DIR" \
-  python3 - "$@" <<'PYEOF'
+  # Git Bash (MSYS2) 还会把传给原生程序 (python3.exe) 的"绝对 POSIX 路径"参数
+  # 自动转成 Windows 路径 (如 /os_root/x -> C:/Program Files/Git/os_root/x),
+  # 用 MSYS2_ARG_CONV_EXCL=* 关闭参数转换, 让 URL 路径原样进入 python
+  local argconv=""
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*) argconv="MSYS2_ARG_CONV_EXCL=*" ;;
+  esac
+  env ${argconv} BAS_URL="$URL" BAS_MODE_CID="$MODE" BAS_REMOTE_DIR="$REMOTE_DIR" \
+    python3 - "$@" <<'PYEOF'
 import json
 import os
 import re
@@ -118,7 +137,13 @@ def quote(p):
 
 def host_is_local(u):
     h = urllib.parse.urlparse(u).hostname or ""
-    return h in ("127.0.0.1", "localhost", "::1", "") or h == os.uname().nodename
+    try:
+        nodename = os.uname().nodename
+    except AttributeError:
+        # Windows 无 os.uname
+        import socket
+        nodename = socket.gethostname()
+    return h in ("127.0.0.1", "localhost", "::1", "") or h == nodename
 
 
 def log_cmd(method, path, note=""):
@@ -158,12 +183,21 @@ def check_uri_dir(d):
     return d
 
 
+def map_abs_osroot(p):
+    """远端 bashttpd 把站点根映射到 /os_root: 用户传远端绝对路径时自动加 /os_root 前缀."""
+    if p.startswith("/") and p != "/os_root" and not p.startswith("/os_root/"):
+        return "/os_root" + p
+    return p
+
+
 def norm_uri_path(p):
-    """文件类 URI (download/view): 不强制结尾斜杠."""
+    """文件类 URI (download/view): 不强制结尾斜杠; 相对路径补前导 / (相对站点根)."""
     if not p:
         die("缺少 URL 路径参数")
     if ".." in p:
         die("URL 路径不允许含 .. (服务端拒绝)")
+    if not p.startswith("/"):
+        p = "/" + p
     # urllib 要求请求目标是 ASCII；保留 URL 分隔符和已有的 %XX 转义。
     return urllib.parse.quote(p, safe=":/?#[]@!$&'()*+,;=%")
 
@@ -600,7 +634,7 @@ elif cmd in ("download", "view"):
     if not a:
         print("用法: %s <URL路径> [本地保存路径]" % cmd); sys.exit(1)
     if cmd == "download":
-        do_download(a[0], a[1] if len(a) > 1 else None)
+        do_download(map_abs_osroot(a[0]), a[1] if len(a) > 1 else None)
     else:
         do_view(a[0])
 elif cmd in ("upload", "upload_stream"):
@@ -643,7 +677,13 @@ PYEOF
 # ============================================================
 show_and_run() {
   echo "+ curl $*"
-  curl "$@"
+  local rc=0
+  curl "$@" || rc=$?
+  if [ $rc -ne 0 ]; then
+    # curl -sS 已把具体错误打到 stderr; 这里补一条明确的 ERROR 行 + 常见原因提示
+    echo "[x] ERROR: curl 失败 exit=$rc (常见: 6=DNS 解析失败, 7=连接被拒/超时, 22=HTTP 状态码>=400 (-f 时), 35/52/56=TLS 或连接中断)" >&2
+  fi
+  return $rc
 }
 
 # 显示 + 执行, 且在 -o 的情形下打印响应码
@@ -669,12 +709,16 @@ cmd_download() {
   local remote="${1:?用法: download <URL路径> [本地保存路径]}"
   local localf="${2:-}"
   case "$remote" in
+    /*) remote="$(map_abs_osroot "$remote")" ;;
+    *)  remote="/$remote" ;;
+  esac
+  case "$remote" in
     ..*|*..*) echo "[x] URL 路径不允许含 .."; exit 1 ;;
   esac
   if [ -n "$localf" ]; then
-    show_and_run -sS -o "$localf" -w 'HTTP %{http_code}, %{size_download} bytes\n' "$URL$remote"
+    show_and_run -sS -f -o "$localf" -w 'HTTP %{http_code}, %{size_download} bytes\n' "$URL$remote"
   else
-    show_and_run -sS -O "$URL$remote"
+    show_and_run -sS -f -O "$URL$remote"
   fi
 }
 
@@ -700,6 +744,7 @@ cmd_upload_stream() { cmd_upload "$@"; }
 cmd_view() {
   if [ "$MODE" = python ]; then pyexec view "$@"; return; fi
   local remote="${1:?用法: view <URL文件路径>}"
+  remote="/${remote#/}"
   case "$remote" in ..*|*..*) echo "[x] URL 路径不允许含 .."; exit 1 ;; esac
   show_and_run -sS "$URL$remote"
 }
