@@ -429,6 +429,7 @@ bas_do_upload() {
    fi
    dir=$(resolve_local_dir "$REQUEST_URI") || \
       bas_post_reply 500 "no directory rule for: $REQUEST_URI"
+   [[ -d $dir ]] || bas_post_reply 404 "directory not found: $REQUEST_URI"
    target="${dir%/}/$name"
    if [[ -n $BODY_FILE ]] && cat "$BODY_FILE" > "$target"; then
       bas_post_reply 200 "uploaded: $name"

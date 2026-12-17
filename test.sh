@@ -11,10 +11,10 @@
 #
 # 服务器无登录/会话 (bashttpd 不支持认证), 故无 login/cookie;
 #   ping     探活: GET / 并识别 bashttpd (Server: Slash Bin Slash Bash)
+#   download / upload / upload_stream / list 均先按站点路径请求 (可省略前导 /);
+#   仅绝对路径返回 404 时加 /os_root 重试一次 (已有前缀则不重试)。
 #   download <URL路径> [本地保存路径]
-#                    下载文件 (URL路径可省略前导 /, 即相对站点根; 路径以 / 开头时视为
-#                    远端绝对路径, 自动加 /os_root/ 前缀, 因远端站点根映射到 /os_root;
-#                    默认保存到当前目录; Python 模式传已有目录则保留原文件名)
+#                    默认保存到当前目录; Python 模式传已有目录则保留原文件名
 #   upload <本地文件> [URL目录]  上传 (POST + X-Bas-Action: upload, raw body 等价 upload_stream)
 #   upload_stream <本地文件> [URL目录]  同 upload (bashttpd 只支持 raw body, 保留与
 #                    参考工具一致的入口; 大文件两种写法等价, 无 multipart 之分)
@@ -85,13 +85,11 @@ for l in sys.stdin.read().splitlines():
     if l: print(urllib.parse.quote(l, safe=""))'
 }
 
-# 远端 bashttpd 把站点根映射到 /os_root: 用户传远端绝对路径时自动加 /os_root 前缀
-# (已是 /os_root 开头的不再重复加)
-map_abs_osroot() {
-  case "$1" in
-    /os_root|/os_root/*) printf '%s' "$1" ;;
-    /*)                  printf '/os_root%s' "$1" ;;
-    *)                   printf '%s' "$1" ;;
+# 补站点根的 / 之前判断: 只有用户传入的绝对路径才可能是 Linux 路径。
+os_root_fallback() {
+  case "${1%%[?#]*}" in
+    /os_root|/os_root/*) ;;
+    /*) printf '/os_root%s' "$1" ;;
   esac
 }
 
@@ -183,13 +181,6 @@ def check_uri_dir(d):
     return d
 
 
-def map_abs_osroot(p):
-    """远端 bashttpd 把站点根映射到 /os_root: 用户传远端绝对路径时自动加 /os_root 前缀."""
-    if p.startswith("/") and p != "/os_root" and not p.startswith("/os_root/"):
-        return "/os_root" + p
-    return p
-
-
 def norm_uri_path(p):
     """文件类 URI (download/view): 不强制结尾斜杠; 相对路径补前导 / (相对站点根)."""
     if not p:
@@ -218,10 +209,21 @@ def do_ping():
     return 0 if code == 200 else 1
 
 
-def do_download(remote, localf=None):
-    remote = norm_uri_path(remote)
-    log_cmd("GET", remote)
-    code, resp = http("GET", remote)
+def request_with_fallback(method, path, fallback, directory=False, note="", upload=None, headers=None):
+    for candidate in (path, fallback):
+        uri = norm_uri_path(check_uri_dir(candidate) if directory else candidate)
+        log_cmd(method, uri, note)
+        code, resp = http(method, uri, data=upload, headers=headers)
+        if code != 404 or not fallback or candidate == fallback:
+            return code, resp
+        resp.close()
+        print("[i] 原路径返回 404, 重试")
+        if upload is not None:
+            upload.seek(0)
+
+
+def do_download(remote, localf=None, fallback=None):
+    code, resp = request_with_fallback("GET", remote, fallback)
     if code != 200:
         print("HTTP %s: %s" % (code, read_body(resp)[:200]))
         sys.exit(1)
@@ -258,21 +260,17 @@ def do_view(remote):
     sys.stdout.flush()
 
 
-def do_list(remote):
-    d = check_uri_dir(remote)
-    log_cmd("GET", d)
-    code, resp = http("GET", d)
-    body = resp.read() if code == 200 else b""
-    ct = resp.headers.get("Content-Type", "")
-    resp.close()
-    if code != 200:
-        print("HTTP %s: %s" % (code, read_body(resp) if isinstance(resp, str) else body[:200]))
-        sys.exit(1)
-    if ct.startswith("text/plain"):
-        # ls 回退模式 (无 tree 命令): 原样输出
-        shutil.copyfileobj(urllib.request.urlopen(URL + d), sys.stdout.buffer, 1 << 16)
-        sys.stdout.flush()
-        return
+def do_list(remote, fallback=None):
+    code, resp = request_with_fallback("GET", remote, fallback, directory=True)
+    with resp:
+        if code != 200:
+            die("HTTP %s: %s" % (code, read_body(resp)[:200]))
+        if resp.headers.get("Content-Type", "").startswith("text/plain"):
+            # ls 回退模式 (无 tree 命令): 直接输出本次响应, 不再重复 GET。
+            sys.stdout.flush()
+            shutil.copyfileobj(resp, sys.stdout.buffer, 1 << 16)
+            return
+        body = resp.read()
     # tree HTML 模式: 解析 <tr data-href=".."> 行成纯文本
     #   每行 7 列: checkbox(略) permissions user group size date name(含树形前缀+链接)
     html = body.decode("utf-8", "replace")
@@ -331,16 +329,15 @@ def check_name(n):
         die("文件/目录名字非法 (空 / 含 / / . / ..): %r" % n)
 
 
-def do_upload(localf, rdir, _raw_placeholder=None):
+def do_upload(localf, rdir, fallback=None):
     if not os.path.isfile(localf):
         die("本地文件不存在: %s" % localf)
     name = os.path.basename(localf)
     check_name(name)
-    d = check_uri_dir(rdir)
     size = os.path.getsize(localf)
-    log_cmd("POST", d, "upload %s -> %s (%d B, raw body)" % (localf, name, size))
+    note = "upload %s -> %s (%d B, raw body)" % (localf, name, size)
     with open(localf, "rb") as f:
-        code, resp = http("POST", d, data=f, headers={
+        code, resp = request_with_fallback("POST", rdir, fallback, directory=True, note=note, upload=f, headers={
             "X-Bas-Action": "upload",
             "X-Bas-Name": quote(name),
             "Content-Type": "application/octet-stream",
@@ -634,15 +631,15 @@ elif cmd in ("download", "view"):
     if not a:
         print("用法: %s <URL路径> [本地保存路径]" % cmd); sys.exit(1)
     if cmd == "download":
-        do_download(map_abs_osroot(a[0]), a[1] if len(a) > 1 else None)
+        do_download(*a)
     else:
         do_view(a[0])
 elif cmd in ("upload", "upload_stream"):
     if not a:
         print("用法: %s <本地文件> [URL目录, 默认 %s]" % (cmd, RDIR)); sys.exit(1)
-    do_upload(a[0], a[1] if len(a) > 1 else RDIR)
+    do_upload(*a)
 elif cmd == "list":
-    do_list(a[0] if a else RDIR)
+    do_list(*a)
 elif cmd == "mkdir":
     if not a:
         print("用法: mkdir <名字> [URL目录]"); sys.exit(1)
@@ -705,36 +702,82 @@ cmd_ping() {
 }
 
 cmd_download() {
-  if [ "$MODE" = python ]; then pyexec download "$@"; return; fi
   local remote="${1:?用法: download <URL路径> [本地保存路径]}"
-  local localf="${2:-}"
+  local localf="${2:-}" fallback
+  fallback=$(os_root_fallback "$remote")
+  remote="/${remote#/}"
+  if [ "$MODE" = python ]; then pyexec download "$remote" "$localf" "$fallback"; return; fi
   case "$remote" in
-    /*) remote="$(map_abs_osroot "$remote")" ;;
-    *)  remote="/$remote" ;;
+    *..*) echo "[x] URL 路径不允许含 .."; exit 1 ;;
   esac
-  case "$remote" in
-    ..*|*..*) echo "[x] URL 路径不允许含 .."; exit 1 ;;
-  esac
-  if [ -n "$localf" ]; then
-    show_and_run -sS -f -o "$localf" -w 'HTTP %{http_code}, %{size_download} bytes\n' "$URL$remote"
-  else
-    show_and_run -sS -f -O "$URL$remote"
-  fi
+
+  local -a output=(-O)
+  [ -n "$localf" ] && output=(-o "$localf")
+  local result rc report='HTTP %{http_code}, %{size_download} bytes\n'
+  while :; do
+    echo "+ curl -sSf ${output[*]} $URL$remote"
+    # -f 不保存错误页; 仅 -o - 需要把状态写到 stderr, 避免捕获文件内容。
+    if [ "$localf" = - ]; then
+      result=$(curl -sSf -o - -w "%{stderr}$report" "$URL$remote" 2>&1 >&3)
+    else
+      result=$(curl -sSf "${output[@]}" -w "$report" "$URL$remote" 2>&1)
+    fi
+    rc=$?
+    if [ "$rc" -eq 22 ] && [[ "${result##*$'\n'}" == 'HTTP 404,'* ]] && [ -n "$fallback" ]; then
+      echo "[i] 原路径返回 404, 重试"
+      remote="$fallback"
+      fallback=""
+      continue
+    fi
+    if [ "$rc" -ne 0 ]; then
+      printf '%s\n' "$result" >&2
+    elif [ -n "$localf" ]; then
+      printf '%s\n' "$result"
+    fi
+    return "$rc"
+  done 3>&1
 }
 
+# upload/list 共用: 一次请求同时取状态、类型和正文, 只输出最终响应。
+curl_dir_request() (
+  local action="$1" dir="$2" fallback="$3" body meta code
+  shift 3
+  case "$dir" in *..*) echo "[x] URL 目录不允许含 .."; return 1 ;; esac
+  body=$(mktemp) || return 1
+  trap 'rm -f "$body"' EXIT
+  while :; do
+    echo "+ curl -sS $* $URL$dir"
+    meta=$(curl -sS "$@" -o "$body" -w '%{http_code} %{content_type}' "$URL$dir") || return $?
+    code=${meta%% *}
+    [ "$code" = 404 ] && [ -n "$fallback" ] || break
+    echo "[i] 原路径返回 404, 重试"
+    dir="$fallback"
+    fallback=""
+  done
+  if [ "$code" != 200 ] || [ "$action" = upload ]; then
+    cat "$body"
+    printf '\nHTTP %s\n' "$code"
+    [ "$code" = 200 ]
+  elif [[ "${meta#* }" == text/plain* ]]; then
+    cat "$body"
+  else
+    curl_list_html < "$body"
+  fi
+)
+
 cmd_upload() {
-  if [ "$MODE" = python ]; then pyexec upload "$@"; return; fi
   local f="${1:?用法: upload <本地文件> [URL目录, 默认 $REMOTE_DIR]}"
-  local dir
+  local dir fallback
   dir=$(last_dir "${2:-}")
+  fallback=$(os_root_fallback "$dir")
+  dir="/${dir#/}"
+  if [ "$MODE" = python ]; then pyexec upload "$f" "$dir" "$fallback"; return; fi
   [ -f "$f" ] || { echo "[x] 本地文件不存在: $f"; exit 1; }
-  case "$dir" in ..*|*..*) echo "[x] URL 目录不允许含 .."; exit 1 ;; esac
-  show_and_run -sS -X POST \
+  curl_dir_request upload "$dir" "$fallback" -X POST \
     -H "X-Bas-Action: upload" \
     -H "X-Bas-Name: $(enc "$(basename "$f")")" \
     -H "Content-Type: application/octet-stream" \
-    --data-binary "@$f" \
-    "$URL$dir" -w '\nHTTP %{http_code}\n'
+    --data-binary "@$f"
 }
 
 # bashttpd 只吃 raw body (无 multipart), upload_stream 与 upload 完全等价;
@@ -750,19 +793,17 @@ cmd_view() {
 }
 
 cmd_list() {
-  if [ "$MODE" = python ]; then pyexec list "$@"; return; fi
-  local remote
-  remote=$(last_dir "${1:-}")
-  case "$remote" in ..*|*..*) echo "[x] URL 目录不允许含 .."; exit 1 ;; esac
-  local ct
-  ct=$(curl -s -o /dev/null -w '%{content_type}' "$URL$remote")
-  if printf '%s' "$ct" | grep -q '^text/plain'; then
-    # ls 回退: 原样输出
-    show_and_run -sS "$URL$remote"
-    return
-  fi
+  local dir fallback
+  dir=$(last_dir "${1:-}")
+  fallback=$(os_root_fallback "$dir")
+  dir="/${dir#/}"
+  if [ "$MODE" = python ]; then pyexec list "$dir" "$fallback"; return; fi
+  curl_dir_request list "$dir" "$fallback"
+}
+
+curl_list_html() {
   # tree HTML: 解析 tr -> 纯文本
-  show_and_run -sS "$URL$remote" | python3 -c '
+  python3 -c '
 import re,sys
 html = sys.stdin.read()
 rows = re.findall(r"<tr data-href=\"[^\"]*\">(.*?)</tr>", html)
