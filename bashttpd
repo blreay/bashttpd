@@ -283,6 +283,8 @@ serve_dir_with_tree()
 serve_dir_with_ls()
 {
    local dir=$1
+   # send_response 的 read 不应裁掉 ls 行末属于文件名的空格。
+   local IFS=
 
    add_response_header "Content-Type" "text/plain"
 

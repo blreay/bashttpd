@@ -21,7 +21,9 @@ class Handler(BaseHTTPRequestHandler):
             '/error': (500, b'error'),
             '/web/': (200, b'web listing\n'),
             '/os_root/tmp/': (200, b'fallback listing\n'),
-            '/os_root/html/': (200, b'<tr data-href="file"><td></td><td>rw</td><td>u</td>'
+            # 真实 bashttpd 的 data-href 是 percent-encoded 完整文件名 (awk: enc = seg[nh]),
+            # test.sh 的 render_list 以 data-href 为名字来源, mock 须与之一致。
+            '/os_root/html/': (200, b'<tr data-href="file.txt"><td></td><td>rw</td><td>u</td>'
                                     b'<td>g</td><td>1</td><td>today</td><td>file.txt</td></tr>'),
             '/denied/': (403, b'denied'),
             '/error/': (500, b'error'),

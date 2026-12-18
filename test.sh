@@ -6,7 +6,7 @@
 #       (option 必须放在 action 之前)
 #
 # options:
-#   -m python|curl   与 bashttpd 的交互实现 (默认 python: 纯标准库内嵌实现, 不依赖 curl)
+#   -m python|curl   默认 python；两种模式都用 python3 处理路径，curl 模式另需 curl
 #   -U URL           服务地址 (默认 http://127.0.0.1:38080)
 #
 # 服务器无登录/会话 (bashttpd 不支持认证), 故无 login/cookie;
@@ -14,14 +14,14 @@
 #   download / upload / upload_stream / list 均先按站点路径请求 (可省略前导 /);
 #   仅绝对路径返回 404 时加 /os_root 重试一次 (已有前缀则不重试)。
 #   download <URL路径> [本地保存路径]
-#                    默认保存到当前目录; Python 模式传已有目录则保留原文件名
+#                    下载文件 (默认保存到当前目录; 传已有目录则保留原文件名)
 #   upload <本地文件> [URL目录]  上传 (POST + X-Bas-Action: upload, raw body 等价 upload_stream)
 #   upload_stream <本地文件> [URL目录]  同 upload (bashttpd 只支持 raw body, 保留与
 #                    参考工具一致的入口; 大文件两种写法等价, 无 multipart 之分)
 #   view <URL文件路径>  在线查看文本文件内容 (GET, 纯文本打到 stdout)
 #   list <URL目录>      列出目录内容 (GET 目录页, tree HTML 解析成纯文本; ls 回退原样输出)
 #   mkdir <名字> [URL目录]           在目录下建子目录 (X-Bas-Action: mkdir)
-#   delete <名字>... [URL目录]       删除目录下若干条目 (X-Bas-Action: delete, body 每行一个名字)
+#   delete <名字>... [URL目录]       删除条目 (多个名字时须显式给出 URL 目录)
 #   rename <旧名> <新名> [URL目录]    重命名 (X-Bas-Action: rename)
 #   copy <名字>... <源URL目录> <目标URL目录>   复制粘贴 (X-Bas-Action: paste + X-Bas-Op: copy)
 #   cut <名字>... <源URL目录> <目标URL目录>   剪切粘贴 (X-Bas-Action: paste + X-Bas-Op: cut)
@@ -32,6 +32,7 @@
 #
 # 默认: URL=http://127.0.0.1:38080  URL目录=/ (即 DOCROOT)
 # 环境变量: URL=  MODE=python|curl  REMOTE_DIR=smoke 使用的 URL 目录
+# 中文或空格路径用引号括住；远端 URI 支持原始文字或 %HH 编码，字面的 ?/#/% 可用 %3F/%23/%25。
 # 所有网络操作执行前都会打印实际请求
 # ============================================================
 set -u
@@ -48,7 +49,7 @@ URL="${URL:-http://127.0.0.1:38080}"
 MODE="${MODE:-python}"
 REMOTE_DIR="${REMOTE_DIR:-/}"
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while getopts "m:U:h" opt; do
   case "$opt" in
@@ -93,10 +94,8 @@ os_root_fallback() {
   esac
 }
 
-# 取 URL 目录参数 (各 action 的最后一个可选参数); 未给则为 $REMOTE_DIR
-last_dir() {
-  if [ -n "${1:-}" ]; then printf '%s' "$1"; else printf '%s' "$REMOTE_DIR"; fi
-}
+# curl 模式复用 Python 模式的 URL 目录处理 (未给则为 $REMOTE_DIR)
+last_dir() { pyexec __uri_dir "${1:-}"; }
 
 # ============================================================
 # python 模式: 内嵌纯标准库实现 (urllib, 无第三方依赖)
@@ -111,6 +110,7 @@ pyexec() {
   esac
   env ${argconv} BAS_URL="$URL" BAS_MODE_CID="$MODE" BAS_REMOTE_DIR="$REMOTE_DIR" \
     python3 - "$@" <<'PYEOF'
+import html
 import json
 import os
 import re
@@ -168,29 +168,41 @@ def read_body(resp):
         return ""
 
 
-def check_uri_dir(d):
-    """URL 目录统一成以 / 结尾; POST 目标 = 目录页的 URI."""
-    if not d:
-        d = RDIR
-    if d and not d.startswith("/"):
-        die("URL 目录必须以 / 开头 (收到: %s)" % d)
-    if ".." in d:
-        die("URL 目录不允许含 .. (服务端拒绝)")
-    if not d.endswith("/"):
-        d += "/"
-    return d
+def quote_uri_part(part, safe):
+    # URI 可混用原始文字和已有的 %HH；只有孤立的 % 需要转义。
+    part = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", part)
+    return urllib.parse.quote(part, safe=safe + "%")
 
 
-def norm_uri_path(p):
-    """文件类 URI (download/view): 不强制结尾斜杠; 相对路径补前导 / (相对站点根)."""
-    if not p:
+def norm_uri_path(p, directory=False):
+    """文件/目录 URI: 拆出 ?query (丢弃 #fragment); 相对路径补前导 / (相对站点根)."""
+    path, sep, query = p.partition("#")[0].partition("?")
+    if not path:
         die("缺少 URL 路径参数")
     if ".." in p:
         die("URL 路径不允许含 .. (服务端拒绝)")
-    if not p.startswith("/"):
-        p = "/" + p
-    # urllib 要求请求目标是 ASCII；保留 URL 分隔符和已有的 %XX 转义。
-    return urllib.parse.quote(p, safe=":/?#[]@!$&'()*+,;=%")
+    if not path.startswith("/"):
+        path = "/" + path
+    if directory and not path.endswith("/"):
+        path += "/"
+    safe = "/:@!$&'()*+,;="
+    return quote_uri_part(path, safe) + sep + quote_uri_part(query, safe + "?[]")
+
+
+def check_uri_dir(d, trailing_slash=True):
+    """Python 沿用目录末尾的 /；curl 保留原写法以匹配精确路由。"""
+    return norm_uri_path(d or RDIR or "/", directory=trailing_slash)
+
+
+def download_target(remote, localf=None):
+    if localf and not os.path.isdir(localf):
+        return localf
+    path = urllib.parse.unquote(remote.partition("?")[0])
+    name = path.rsplit("/", 1)[-1] or "bas_download"
+    if (name in (".", "..") or "\0" in name or os.path.basename(name) != name
+            or os.path.splitdrive(name)[0]):
+        die("URL 末段不能用作本地文件名，请指定保存路径 (收到: %r)" % name)
+    return os.path.join(localf or ".", name)
 
 
 # ---------- GET 类 ----------
@@ -227,9 +239,7 @@ def do_download(remote, localf=None, fallback=None):
     if code != 200:
         print("HTTP %s: %s" % (code, read_body(resp)[:200]))
         sys.exit(1)
-    if not localf or os.path.isdir(localf):
-        name = os.path.basename(urllib.parse.unquote(remote.split("?")[0])) or "bas_download"
-        localf = os.path.join(localf or "", name)
+    localf = download_target(remote, localf)
     n = 0
     with open(localf, "wb") as f:
         shutil.copyfileobj(resp, f, 1 << 16)
@@ -260,33 +270,31 @@ def do_view(remote):
     sys.stdout.flush()
 
 
-def do_list(remote, fallback=None):
+def render_list(ct, body):
+    if ct.startswith("text/plain"):
+        # ls 回退 (无 tree 命令): 原样输出本次响应。
+        sys.stdout.flush()
+        sys.stdout.buffer.write(body)
+        return
+    # tree HTML 模式: data-href 是编码后的真实文件名，不裁剪空格。
+    page = body.decode("utf-8", "replace")
+    rows = re.findall(r'<tr data-href="([^"]*)">(.*?)</tr>', page)
+    print("total %d" % len(rows))
+    for href, row in rows:
+        tds = re.findall(r'<td[^>]*>(.*?)</td>', row)
+        if len(tds) < 7:
+            continue
+        perm, user, group, size, date = tds[1:6]
+        name = urllib.parse.unquote(html.unescape(href))
+        print("%s  %-8s %-8s %10s  %s  %s" % (perm, user, group, size, date, name))
+
+
+def do_list(remote=None, fallback=None):
     code, resp = request_with_fallback("GET", remote, fallback, directory=True)
     with resp:
         if code != 200:
             die("HTTP %s: %s" % (code, read_body(resp)[:200]))
-        if resp.headers.get("Content-Type", "").startswith("text/plain"):
-            # ls 回退模式 (无 tree 命令): 直接输出本次响应, 不再重复 GET。
-            sys.stdout.flush()
-            shutil.copyfileobj(resp, sys.stdout.buffer, 1 << 16)
-            return
-        body = resp.read()
-    # tree HTML 模式: 解析 <tr data-href=".."> 行成纯文本
-    #   每行 7 列: checkbox(略) permissions user group size date name(含树形前缀+链接)
-    html = body.decode("utf-8", "replace")
-    print("total %d" % ((len(re.findall(r'<tr data-href="[^"]*"', html))) or 0))
-    for m in re.finditer(r'<tr data-href="[^"]*">(.*?)</tr>', html):
-        tds = re.findall(r'<td[^>]*>(.*?)</td>', m.group(1))
-        if len(tds) < 7:
-            continue
-        perm, user, group, size, date, name_td = tds[1], tds[2], tds[3], tds[4], tds[5], tds[6]
-        mm = re.search(r'<a href="([^"]*)">(.*)</a>', name_td)
-        if mm:
-            name = re.sub(r"<[^>]+>", "", mm.group(2)).strip()
-        else:
-            name = re.sub(r"<[^>]+>", "", name_td).strip()
-        print("%s  %-8s %-8s %10s  %s  %s" % (perm, user, group, size, date, name))
-    return
+        render_list(resp.headers.get("Content-Type", ""), resp.read())
 
 
 # ---------- POST (X-Bas-Action) 类 ----------
@@ -414,7 +422,7 @@ def do_smoke():
     def sk(m, why):
         print("  - %s (跳过: %s)" % (m, why)); res["s"] += 1
 
-    d = check_uri_dir(None)
+    d = check_uri_dir(None).partition("?")[0]
     print("== smoke(python) 目标: %s | 测试目录: %s ==" % (URL, d))
 
     # 0 ping
@@ -625,7 +633,16 @@ def do_smoke():
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
 a = sys.argv[2:]
-if cmd == "ping":
+if cmd == "__uri_dir":
+    print(check_uri_dir(a[0], trailing_slash=False))
+elif cmd == "__uri_file":
+    print(norm_uri_path(a[0]))
+elif cmd == "__download_target":
+    print(download_target(a[0], a[1]))
+elif cmd == "__render_list":
+    with open(a[1], "rb") as f:
+        render_list(a[0], f.read())
+elif cmd == "ping":
     sys.exit(do_ping())
 elif cmd in ("download", "view"):
     if not a:
@@ -673,9 +690,9 @@ PYEOF
 # curl 模式辅助
 # ============================================================
 show_and_run() {
-  echo "+ curl $*"
+  echo "+ curl --globoff $*"
   local rc=0
-  curl "$@" || rc=$?
+  curl --globoff "$@" || rc=$?
   if [ $rc -ne 0 ]; then
     # curl -sS 已把具体错误打到 stderr; 这里补一条明确的 ERROR 行 + 常见原因提示
     echo "[x] ERROR: curl 失败 exit=$rc (常见: 6=DNS 解析失败, 7=连接被拒/超时, 22=HTTP 状态码>=400 (-f 时), 35/52/56=TLS 或连接中断)" >&2
@@ -704,23 +721,24 @@ cmd_ping() {
 cmd_download() {
   local remote="${1:?用法: download <URL路径> [本地保存路径]}"
   local localf="${2:-}" fallback
+  # 仅用户传入的绝对路径才做 /os_root 404 重试; 相对路径按站点根解释, 不重试
   fallback=$(os_root_fallback "$remote")
-  remote="/${remote#/}"
+  remote=$(pyexec __uri_file "$remote") || return
+  if [ -n "$fallback" ]; then
+    fallback=$(pyexec __uri_file "$fallback") || return
+  fi
   if [ "$MODE" = python ]; then pyexec download "$remote" "$localf" "$fallback"; return; fi
-  case "$remote" in
-    *..*) echo "[x] URL 路径不允许含 .."; exit 1 ;;
-  esac
-
-  local -a output=(-O)
-  [ -n "$localf" ] && output=(-o "$localf")
+  if [ -z "$localf" ] || [ -d "$localf" ]; then
+    localf=$(pyexec __download_target "$remote" "$localf") || return
+  fi
   local result rc report='HTTP %{http_code}, %{size_download} bytes\n'
   while :; do
-    echo "+ curl -sSf ${output[*]} $URL$remote"
+    echo "+ curl --globoff -sSf -o $localf $URL$remote"
     # -f 不保存错误页; 仅 -o - 需要把状态写到 stderr, 避免捕获文件内容。
     if [ "$localf" = - ]; then
-      result=$(curl -sSf -o - -w "%{stderr}$report" "$URL$remote" 2>&1 >&3)
+      result=$(curl --globoff -sSf -o - -w "%{stderr}$report" "$URL$remote" 2>&1 >&3)
     else
-      result=$(curl -sSf "${output[@]}" -w "$report" "$URL$remote" 2>&1)
+      result=$(curl --globoff -sSf -o "$localf" -w "$report" "$URL$remote" 2>&1)
     fi
     rc=$?
     if [ "$rc" -eq 22 ] && [[ "${result##*$'\n'}" == 'HTTP 404,'* ]] && [ -n "$fallback" ]; then
@@ -731,7 +749,7 @@ cmd_download() {
     fi
     if [ "$rc" -ne 0 ]; then
       printf '%s\n' "$result" >&2
-    elif [ -n "$localf" ]; then
+    else
       printf '%s\n' "$result"
     fi
     return "$rc"
@@ -746,8 +764,8 @@ curl_dir_request() (
   body=$(mktemp) || return 1
   trap 'rm -f "$body"' EXIT
   while :; do
-    echo "+ curl -sS $* $URL$dir"
-    meta=$(curl -sS "$@" -o "$body" -w '%{http_code} %{content_type}' "$URL$dir") || return $?
+    echo "+ curl --globoff -sS $* $URL$dir"
+    meta=$(curl --globoff -sS "$@" -o "$body" -w '%{http_code} %{content_type}' "$URL$dir") || return $?
     code=${meta%% *}
     [ "$code" = 404 ] && [ -n "$fallback" ] || break
     echo "[i] 原路径返回 404, 重试"
@@ -761,21 +779,24 @@ curl_dir_request() (
   elif [[ "${meta#* }" == text/plain* ]]; then
     cat "$body"
   else
-    curl_list_html < "$body"
+    pyexec __render_list "${meta#* }" "$body"
   fi
 )
 
 cmd_upload() {
   local f="${1:?用法: upload <本地文件> [URL目录, 默认 $REMOTE_DIR]}"
   local dir fallback
-  dir=$(last_dir "${2:-}")
-  fallback=$(os_root_fallback "$dir")
-  dir="/${dir#/}"
+  # fallback 须在目录规范化前按原始入参判定 (只有绝对路径才重试)
+  fallback=$(os_root_fallback "${2:-$REMOTE_DIR}")
+  dir=$(last_dir "${2:-}") || return
+  if [ -n "$fallback" ]; then
+    fallback=$(pyexec __uri_dir "$fallback") || return
+  fi
   if [ "$MODE" = python ]; then pyexec upload "$f" "$dir" "$fallback"; return; fi
   [ -f "$f" ] || { echo "[x] 本地文件不存在: $f"; exit 1; }
   curl_dir_request upload "$dir" "$fallback" -X POST \
     -H "X-Bas-Action: upload" \
-    -H "X-Bas-Name: $(enc "$(basename "$f")")" \
+    -H "X-Bas-Name: $(enc "${f##*/}")" \
     -H "Content-Type: application/octet-stream" \
     --data-binary "@$f"
 }
@@ -787,59 +808,54 @@ cmd_upload_stream() { cmd_upload "$@"; }
 cmd_view() {
   if [ "$MODE" = python ]; then pyexec view "$@"; return; fi
   local remote="${1:?用法: view <URL文件路径>}"
-  remote="/${remote#/}"
-  case "$remote" in ..*|*..*) echo "[x] URL 路径不允许含 .."; exit 1 ;; esac
+  remote=$(pyexec __uri_file "$remote") || return
   show_and_run -sS "$URL$remote"
 }
 
 cmd_list() {
   local dir fallback
-  dir=$(last_dir "${1:-}")
-  fallback=$(os_root_fallback "$dir")
-  dir="/${dir#/}"
+  # fallback 须在目录规范化前按原始入参判定 (只有绝对路径才重试)
+  fallback=$(os_root_fallback "${1:-$REMOTE_DIR}")
+  dir=$(last_dir "${1:-}") || return
+  if [ -n "$fallback" ]; then
+    fallback=$(pyexec __uri_dir "$fallback") || return
+  fi
   if [ "$MODE" = python ]; then pyexec list "$dir" "$fallback"; return; fi
   curl_dir_request list "$dir" "$fallback"
-}
-
-curl_list_html() {
-  # tree HTML: 解析 tr -> 纯文本
-  python3 -c '
-import re,sys
-html = sys.stdin.read()
-rows = re.findall(r"<tr data-href=\"[^\"]*\">(.*?)</tr>", html)
-print("total %d" % len(rows))
-for r in rows:
-    tds = re.findall(r"<td[^>]*>(.*?)</td>", r)
-    if len(tds) < 7: continue
-    perm,u,g,size,date = tds[1],tds[2],tds[3],tds[4],tds[5]
-    m = re.search(r"<a href=\"[^\"]*\">(.*)</a>", tds[6])
-    name = re.sub(r"<[^>]+>","",m.group(1)).strip() if m else re.sub(r"<[^>]+>","",tds[6]).strip()
-    print("%s  %-8s %-8s %10s  %s  %s" % (perm,u,g,size,date,name))
-'
 }
 
 post_action_curl() {
   # $1=URL目录 $2=action  其余 -H/-d/--data-binary 透传
   local d="$1" act="$2"; shift 2
-  curl -sS -X POST -H "X-Bas-Action: $act" "$@" "$URL$d" -w '\nHTTP %{http_code}\n'
+  curl --globoff -sS -X POST -H "X-Bas-Action: $act" "$@" "$URL$d" -w '\nHTTP %{http_code}\n'
 }
 
 cmd_mkdir() {
   if [ "$MODE" = python ]; then pyexec mkdir "$@"; return; fi
   local name="${1:?用法: mkdir <名字> [URL目录]}"
   local dir
-  dir=$(last_dir "${2:-}")
-  case "$dir" in ..*|*..*) echo "[x] URL 目录不允许含 .."; exit 1 ;; esac
+  dir=$(last_dir "${2:-}") || return
   echo "+ curl -X POST -H 'X-Bas-Action: mkdir' -H 'X-Bas-Name: $(enc "$name")' $URL$dir"
   post_action_curl "$dir" mkdir -H "X-Bas-Name: $(enc "$name")"
 }
 
 cmd_delete() {
-  if [ "$MODE" = python ]; then pyexec delete "$@"; return; fi
   [ $# -ge 1 ] || { echo "用法: delete <名字>... [URL目录]"; exit 1; }
-  local dir
-  if [ $# -ge 2 ]; then dir=$(last_dir "${!#}"); set -- "${@:1:$#-1}"; else dir=$(last_dir ""); fi
-  case "$dir" in ..*|*..*) echo "[x] URL 目录不允许含 .."; exit 1 ;; esac
+  # 多个名字时最后一个参数被解释为 URL 目录: 须显式以 / (或 %2F) 开头,
+  # 防止把第二个名字误当目录 (相对路径会被 norm_uri_path 自动补 / 而放行)
+  if [ $# -ge 2 ]; then
+    case "${!#}" in
+      /*|%2F*|%2f*) ;;
+      *) echo "[x] 多个名字时须显式给出 URL 目录 (以 / 开头, 收到: ${!#})"; return 1 ;;
+    esac
+  fi
+  if [ "$MODE" = python ]; then pyexec delete "$@"; return; fi
+  local dir=""
+  if [ $# -ge 2 ]; then
+    dir="${!#}"
+    set -- "${@:1:$#-1}"
+  fi
+  dir=$(last_dir "$dir") || return
   local body=""
   local n
   for n in "$@"; do body+="$(enc "$n")
@@ -855,8 +871,7 @@ cmd_rename() {
   [ $# -ge 2 ] || { echo "用法: rename <旧名> <新名> [URL目录]"; exit 1; }
   local old="$1" new="$2"
   local dir
-  dir=$(last_dir "${3:-}")
-  case "$dir" in ..*|*..*) echo "[x] URL 目录不允许含 .."; exit 1 ;; esac
+  dir=$(last_dir "${3:-}") || return
   echo "+ curl -X POST -H 'X-Bas-Action: rename' -H 'X-Bas-Name: $(enc "$old")' -H 'X-Bas-New-Name: $(enc "$new")' $URL$dir"
   post_action_curl "$dir" rename -H "X-Bas-Name: $(enc "$old")" -H "X-Bas-New-Name: $(enc "$new")"
 }
@@ -872,6 +887,9 @@ cmd_paste_impl() {
   local op="$1"; shift
   [ $# -ge 3 ] || { echo "用法: $op <名字>... <源URL目录> <目标URL目录>"; exit 1; }
   local dst="${!#}" src="${@: -2:1}"
+  [ -n "$src" ] && [ -n "$dst" ] || { echo "[x] 缺少源或目标 URL 目录"; return 1; }
+  src=$(last_dir "$src") || return
+  dst=$(last_dir "$dst") || return
   set -- "${@:1:$#-2}"
   local body="$src
 "
@@ -890,12 +908,12 @@ cmd_favorite() {
   local dir
   case "$act" in
     list)
-      dir=$(last_dir "")
+      dir=$(last_dir "") || return
       echo "+ curl -X POST -H 'X-Bas-Action: favlist' $URL$dir"
       post_action_curl "$dir" favlist
       ;;
     add)
-      dir=$(last_dir "${2:-}")
+      dir=$(last_dir "${2:-}") || return
       echo "+ curl -X POST -H 'X-Bas-Action: favadd' $URL$dir"
       post_action_curl "$dir" favadd
       ;;
@@ -912,7 +930,9 @@ cmd_favorite() {
 cmd_smoke() {
   if [ "$MODE" = python ]; then pyexec smoke; return; fi
   local d tag sd pass=0 fail=0 skip=0 code body upname T
-  d="${REMOTE_DIR%/}/"
+  d=$(last_dir "") || return
+  d=${d%%\?*}
+  d=${d%/}/
   tag="smoke-cl"
   sd="$d$tag/"
   ok() { echo "  ✓ $1"; pass=$((pass+1)); }
